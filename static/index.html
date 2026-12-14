@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Lem-in Visualizer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="shell">
+  <!-- Header -->
+  <header class="shell-header">
+    <div class="brand">
+      <div class="brand-mark">
+        <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <path d="M12 2L15 18H9L12 2Z" stroke="#60a5fa" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M9 18H15" stroke="#60a5fa" stroke-width="2" stroke-linecap="round"/>
+          <path d="M12 2V18" stroke="#60a5fa" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <div class="brand-title">Lem-in <span class="brand-sub">Visualizer</span></div>
+        <div class="brand-desc">Ant colony pathfinding simulation</div>
+      </div>
+    </div>
+    <div class="header-actions">
+      <span class="pill status-pill" id="headerStatus"><span class="dot"></span>Idle</span>
+    </div>
+  </header>
+
+  <!-- Error banner (floating, never covers the graph) -->
+  <div id="errorBanner" class="error-banner" style="display:none;">
+    <span id="errorMessage"></span>
+    <button class="btn btn-icon btn-small" onclick="document.getElementById('errorBanner').style.display='none'">✕</button>
+  </div>
+
+  <!-- Main: graph center, controls sidebar -->
+  <div class="workspace">
+    <!-- Center: Visualization (always visible, never covered) -->
+    <section class="viz-section">
+      <div class="viz-card">
+        <div class="viz-header">
+          <h2 class="viz-title">Colony Map</h2>
+          <div class="viz-meta" id="vizMeta">—</div>
+        </div>
+        <div class="viz-wrap" id="vizWrap">
+          <div class="viz" id="viz"></div>
+          <div class="viz-grid" id="vizGrid"></div>
+        </div>
+        <div class="viz-footer">
+          <div class="legend">
+            <div class="legend-item"><span class="legend-dot start"></span><span>Start</span></div>
+            <div class="legend-item"><span class="legend-dot end"></span><span>End</span></div>
+            <div class="legend-item"><span class="legend-dot room"></span><span>Room</span></div>
+            <div class="legend-item"><span class="legend-dot ant"></span><span>Ant</span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Right: Controls & Info (scrollable, never covers graph) -->
+    <aside class="control-section">
+      <!-- Stats -->
+      <div class="card stats-card">
+        <div class="card-head">
+          <h3 class="card-title">Farm Statistics</h3>
+        </div>
+        <div class="card-body">
+          <div class="stat-grid">
+            <div class="stat">
+              <div class="stat-value" id="statAnts">—</div>
+              <div class="stat-label">Ants</div>
+            </div>
+            <div class="stat">
+              <div class="stat-value" id="statRooms">—</div>
+              <div class="stat-label">Rooms</div>
+            </div>
+            <div class="stat">
+              <div class="stat-value" id="statLinks">—</div>
+              <div class="stat-label">Links</div>
+            </div>
+            <div class="stat">
+              <div class="stat-value" id="statTurns">—</div>
+              <div class="stat-label">Turns</div>
+            </div>
+          </div>
+          <div class="meta-list">
+            <div class="meta-row"><span class="meta-key">Start</span><span class="meta-value" id="metaStart">—</span></div>
+            <div class="meta-row"><span class="meta-key">End</span><span class="meta-value" id="metaEnd">—</span></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Controls -->
+      <div class="card controls-card">
+        <div class="card-head">
+          <h3 class="card-title">Simulation</h3>
+        </div>
+        <div class="card-body">
+          <div class="input-group">
+            <label class="field-label">Map Input</label>
+            <textarea id="pasteInput" class="field-input" rows="5" placeholder="Paste lem-in map here…"></textarea>
+          </div>
+
+          <div class="toolbar-row">
+            <input type="file" id="fileInput" class="file-input" accept=".txt,.map">
+            <button class="btn btn-outline" id="loadSample">Load sample</button>
+          </div>
+
+          <div class="btn-group">
+            <button class="btn btn-primary" id="solveBtn">Solve &amp; Visualize</button>
+          </div>
+
+          <div class="divider"><span>Playback</span></div>
+
+          <div class="playback-row">
+            <button class="btn btn-icon" id="stepBack" title="Previous turn (Left arrow)">⏮</button>
+            <button class="btn btn-icon play-toggle" id="playBtn" title="Play / Pause (Space)">▶</button>
+            <button class="btn btn-icon" id="stepFwd" title="Next turn (Right arrow)">⏭</button>
+            <button class="btn btn-icon" id="resetBtn" title="Reset (Home)">↺</button>
+          </div>
+
+          <div class="input-group compact">
+            <label class="field-label">Speed</label>
+            <div class="range-wrap">
+              <input type="range" id="speed" min="1" max="30" value="8" class="range-input">
+              <span class="range-value" id="speedValue">8×</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Turn HUD (floating info, sits beside graph, not on top) -->
+      <div class="card hud-card">
+        <div class="card-body">
+          <div class="hud">
+            <div class="hud-row">
+              <span class="hud-label">Turn</span>
+              <span class="hud-value" id="turnNum">0</span>
+              <span class="hud-divider">/</span>
+              <span class="hud-value" id="turnTotal">0</span>
+            </div>
+            <div class="hud-row">
+              <span class="hud-label">Ants at End</span>
+              <span class="hud-value" id="antsAtEnd">0</span>
+              <span class="hud-divider">/</span>
+              <span class="hud-value" id="antsTotal">0</span>
+            </div>
+          </div>
+          <div class="corner-info" id="cornerInfo">
+            <span class="corner-dot" id="cornerDot"></span>
+            <span class="corner-text" id="cornerText">Ready</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Move log -->
+      <div class="card log-card">
+        <div class="card-head">
+          <h3 class="card-title">Move Log</h3>
+          <button class="btn btn-icon btn-small" id="clearLog" title="Clear log">🗑</button>
+        </div>
+        <div class="card-body">
+          <div class="move-log" id="moveLog">
+            <div class="log-empty">No moves yet. Load a map and solve.</div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <footer class="shell-footer">
+    <div class="footer-text">Lem-in Visualizer &middot; Go backend &bull; SVG frontend</div>
+    <div class="footer-hint">Keyboard: Space &middot; Play/Pause &bull; Arrows &middot; Step &bull; Home &middot; Reset</div>
+  </footer>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
