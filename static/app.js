@@ -89,26 +89,139 @@ function addLink(farm, r1, r2) {
   if (!farm.links[r2].includes(r1)) farm.links[r2].push(r1);
 }
 
-// ---------- Solver (ports Go antfarm.Solve) ----------
+// ---------- Solver (optimal node-splitting + SPFA max-flow, matches Go antfarm.Solve) ----------
 function solve(farm) {
-  const paths = findShortestPaths(farm);
-  if (paths.length === 0) {
-    throw new Error("ERROR: invalid data format, no path between start and end");
-  }
-  paths.sort((a, b) => a.length - b.length);
-
-  const turns = simulateAnts(farm, paths);
+  const t0 = performance.now();
 
   const seen = new Set();
   const links = [];
-  for (const r1 of Object.keys(farm.links)) {
-    for (const r2 of farm.links[r1]) {
-      const key = r1 < r2 ? r1 + "-" + r2 : r2 + "-" + r1;
+  for (const r1 of farm.roomOrder) {
+    for (const r2 of (farm.links[r1] || [])) {
+      const a = r1 < r2 ? r1 : r2;
+      const b = r1 < r2 ? r2 : r1;
+      const key = a + "\0" + b;
       if (seen.has(key)) continue;
       seen.add(key);
       links.push([r1, r2]);
     }
   }
+
+  const n = farm.roomOrder.length;
+  const roomID = new Map();
+  farm.roomOrder.forEach((name, idx) => roomID.set(name, idx));
+  const startID = roomID.get(farm.start);
+  const endID = roomID.get(farm.end);
+
+  // Fast path: direct link start -> end
+  if ((farm.links[farm.start] || []).includes(farm.end)) {
+    const turn = [];
+    for (let ant = 1; ant <= farm.ants; ant++) {
+      turn.push({ ant, room: farm.end });
+    }
+    return {
+      ants: farm.ants,
+      rooms: farm.rooms,
+      links,
+      start: farm.start,
+      end: farm.end,
+      paths: [[farm.start, farm.end]],
+      turns: [turn],
+      solveTimeMs: performance.now() - t0,
+    };
+  }
+
+  const totalNodes = 2 * n;
+  const adj = Array.from({ length: totalNodes }, () => []);
+  const edges = [];
+
+  function addEdge(u, v, cap, cost) {
+    const fwdIdx = edges.length;
+    const revIdx = fwdIdx + 1;
+    edges.push({ to: v, rev: revIdx, cap, flow: 0, cost });
+    edges.push({ to: u, rev: fwdIdx, cap: 0, flow: 0, cost: -cost });
+    adj[u].push(fwdIdx);
+    adj[v].push(revIdx);
+  }
+
+  for (let v = 0; v < n; v++) {
+    if (v === startID || v === endID) continue;
+    addEdge(2 * v, 2 * v + 1, 1, 0);
+  }
+
+  for (const [r1, r2] of links) {
+    const u = roomID.get(r1);
+    const v = roomID.get(r2);
+    if (u !== endID && v !== startID) addEdge(2 * u + 1, 2 * v, 1, 1);
+    if (v !== endID && u !== startID) addEdge(2 * v + 1, 2 * u, 1, 1);
+  }
+
+  const source = 2 * startID + 1;
+  const sink = 2 * endID;
+  const INF = 1e9;
+  const dist = new Array(totalNodes);
+  const parentNode = new Array(totalNodes);
+  const parentEdge = new Array(totalNodes);
+  const inQueue = new Array(totalNodes);
+
+  let bestPaths = [];
+  let bestTurns = -1;
+
+  while (true) {
+    dist.fill(INF);
+    inQueue.fill(false);
+    dist[source] = 0;
+    const queue = [source];
+    inQueue[source] = true;
+
+    for (let head = 0; head < queue.length; head++) {
+      const u = queue[head];
+      inQueue[u] = false;
+      const du = dist[u];
+      for (const eIdx of adj[u]) {
+        const e = edges[eIdx];
+        if (e.cap > e.flow && du + e.cost < dist[e.to]) {
+          dist[e.to] = du + e.cost;
+          parentNode[e.to] = u;
+          parentEdge[e.to] = eIdx;
+          if (!inQueue[e.to]) {
+            queue.push(e.to);
+            inQueue[e.to] = true;
+          }
+        }
+      }
+    }
+
+    if (dist[sink] === INF) break;
+
+    for (let cur = sink; cur !== source; cur = parentNode[cur]) {
+      const eIdx = parentEdge[cur];
+      edges[eIdx].flow++;
+      edges[edges[eIdx].rev].flow--;
+    }
+
+    const currentPaths = extractFlowPaths(startID, endID, adj, edges);
+    currentPaths.sort((a, b) => a.length - b.length);
+
+    const k = currentPaths.length;
+    let sumL = 0;
+    for (const p of currentPaths) sumL += p.length - 1;
+    const turns = Math.ceil((farm.ants + sumL) / k) - 1;
+    const longest = currentPaths[k - 1].length - 1;
+
+    if (bestTurns === -1 || (turns < bestTurns && longest <= turns)) {
+      bestTurns = turns;
+      bestPaths = currentPaths;
+    } else if (longest >= bestTurns) {
+      break;
+    }
+  }
+
+  if (bestPaths.length === 0) {
+    throw new Error("ERROR: invalid data format, no path between start and end");
+  }
+
+  const namedPaths = bestPaths.map(p => p.map(id => farm.roomOrder[id]));
+  const turns = simulateDisjointPaths(farm.ants, namedPaths, bestTurns);
 
   return {
     ants: farm.ants,
@@ -116,104 +229,87 @@ function solve(farm) {
     links,
     start: farm.start,
     end: farm.end,
+    paths: namedPaths,
     turns,
+    solveTimeMs: performance.now() - t0,
   };
 }
 
-function findShortestPaths(farm) {
-  const dist = bfsDistances(farm, farm.start);
-  if (!(farm.end in dist)) return [];
-
+function extractFlowPaths(startID, endID, adj, edges) {
   const paths = [];
-  const current = [];
-  const visited = {};
-
-  function dfs(node) {
-    current.push(node);
-    visited[node] = true;
-    if (node === farm.end) {
-      paths.push([...current]);
-    } else {
-      for (const neighbor of farm.links[node] || []) {
-        if (!visited[neighbor] && dist[neighbor] === dist[node] + 1) {
-          dfs(neighbor);
+  const source = 2 * startID + 1;
+  for (const eIdx of adj[source]) {
+    const e = edges[eIdx];
+    if (e.cap > 0 && e.flow === 1) {
+      let curr = Math.floor(e.to / 2);
+      const p = [startID, curr];
+      while (curr !== endID) {
+        const outNode = 2 * curr + 1;
+        let next = -1;
+        for (const neIdx of adj[outNode]) {
+          const ne = edges[neIdx];
+          if (ne.cap > 0 && ne.flow === 1) {
+            next = Math.floor(ne.to / 2);
+            break;
+          }
         }
+        if (next === -1) break;
+        p.push(next);
+        curr = next;
       }
+      paths.push(p);
     }
-    visited[node] = false;
-    current.pop();
   }
-
-  dfs(farm.start);
   return paths;
 }
 
-function bfsDistances(farm, start) {
-  const dist = { [start]: 0 };
-  const q = [start];
-  while (q.length) {
-    const node = q.shift();
-    for (const neighbor of farm.links[node] || []) {
-      if (!(neighbor in dist)) {
-        dist[neighbor] = dist[node] + 1;
-        q.push(neighbor);
-      }
+function simulateDisjointPaths(antCount, paths, totalTurns) {
+  const k = paths.length;
+  const counts = paths.map(p => Math.max(0, totalTurns - (p.length - 1) + 1));
+  let sumCap = counts.reduce((a, b) => a + b, 0);
+  let excess = sumCap - antCount;
+  for (let i = k - 1; i >= 0 && excess > 0; i--) {
+    if (counts[i] > 0) {
+      const take = Math.min(counts[i], excess);
+      counts[i] -= take;
+      excess -= take;
     }
   }
-  return dist;
-}
 
-function simulateAnts(farm, paths) {
-  const antCount = farm.ants;
-  const end = farm.end;
-
-  const antPath = new Array(antCount + 1);
-  for (let i = 1; i <= antCount; i++) antPath[i] = (i - 1) % paths.length;
-
-  const antPos = new Array(antCount + 1).fill(0);
-  const finished = new Array(antCount + 1).fill(false);
-  let finishedCount = 0;
-  const roomOccupant = {};
-
+  let antID = 1;
+  const rem = [...counts];
   const turns = [];
+  let inFlight = [];
 
-  while (finishedCount < antCount) {
+  while (antID <= antCount || inFlight.length > 0) {
     const moves = [];
-    for (let ant = antCount; ant >= 1; ant--) {
-      if (finished[ant]) continue;
-      const p = paths[antPath[ant]];
+    const nextInFlight = [];
 
-      if (antPos[ant] === 0) {
-        if (p.length < 2) continue;
-        const firstRoom = p[1];
-        if (firstRoom === end) {
-          moves.push({ ant, room: end });
-          finished[ant] = true; finishedCount++; antPos[ant] = -1;
-        } else if (roomOccupant[firstRoom] === undefined || roomOccupant[firstRoom] === 0) {
-          roomOccupant[firstRoom] = ant;
-          antPos[ant] = 1;
-          moves.push({ ant, room: firstRoom });
-        }
-      } else if (antPos[ant] > 0) {
-        const curIdx = antPos[ant];
-        if (curIdx >= p.length - 1) continue;
-        const nextRoom = p[curIdx + 1];
-        const curRoom = p[curIdx];
-        if (nextRoom === end) {
-          roomOccupant[curRoom] = 0;
-          moves.push({ ant, room: end });
-          finished[ant] = true; finishedCount++; antPos[ant] = -1;
-        } else if (roomOccupant[nextRoom] === undefined || roomOccupant[nextRoom] === 0) {
-          roomOccupant[curRoom] = 0;
-          roomOccupant[nextRoom] = ant;
-          antPos[ant] = curIdx + 1;
-          moves.push({ ant, room: nextRoom });
-        }
+    for (const a of inFlight) {
+      const pos = a.pos + 1;
+      const p = paths[a.pathIdx];
+      moves.push({ ant: a.id, room: p[pos] });
+      if (pos < p.length - 1) {
+        nextInFlight.push({ id: a.id, pathIdx: a.pathIdx, pos });
       }
     }
-    if (moves.length) turns.push(moves);
-    if (turns.length > 10000) break;
+
+    for (let i = 0; i < k; i++) {
+      if (rem[i] > 0 && antID <= antCount) {
+        const p = paths[i];
+        moves.push({ ant: antID, room: p[1] });
+        if (p.length > 2) {
+          nextInFlight.push({ id: antID, pathIdx: i, pos: 1 });
+        }
+        antID++;
+        rem[i]--;
+      }
+    }
+
+    turns.push(moves);
+    inFlight = nextInFlight;
   }
+
   return turns;
 }
 
@@ -246,13 +342,29 @@ const metaEnd = document.getElementById('metaEnd');
 const moveLog = document.getElementById('moveLog');
 const clearLog = document.getElementById('clearLog');
 const vizMeta = document.getElementById('vizMeta');
+const fitViewBtn = document.getElementById('fitViewBtn');
+const focusPathsToggle = document.getElementById('focusPathsToggle');
+const layoutModeSelect = document.getElementById('layoutMode');
+
+const PATH_COLORS = [
+  '#38bdf8', '#34d399', '#fbbf24', '#a78bfa',
+  '#fb7185', '#22d3ee', '#a3e635', '#fb923c',
+  '#e879f9', '#60a5fa'
+];
 
 // ---------- State ----------
 let solution = null;
 let svg = null;
+let viewport = null;
+let antLayer = null;
+let antCircles = {}; // antId -> <circle>
+let startBadge = null;
+let endBadge = null;
 let roomElements = {}; // name -> room <g> element
 let linkElements = []; // {el, a, b}
 let roomPositions = {};
+let layoutMetrics = { nodeRadius: 14, antRadius: 5, fontSize: 10, hideLabels: false, isDense: false, mode: 'coords' };
+let viewState = { x: 0, y: 0, k: 1 };
 let frames = [];
 let currentFrame = 0;
 let progress = 0;
@@ -285,27 +397,155 @@ function countAtEnd(frame) {
 }
 
 // ---------- Layout ----------
+function resolveLayoutMode(sol) {
+  const pref = layoutModeSelect ? layoutModeSelect.value : 'auto';
+  if (pref === 'lanes' && sol.paths && sol.paths.length > 0) return 'lanes';
+  if (pref === 'coords') return 'coords';
+  const roomCount = Object.keys(sol.rooms || {}).length;
+  if (roomCount > 45 && sol.paths && sol.paths.length > 0) return 'lanes';
+  return 'coords';
+}
+
 function computeLayout(sol) {
   if (!sol || !sol.rooms || Object.keys(sol.rooms).length === 0) {
     throw new Error('No rooms to render');
   }
+  const mode = resolveLayoutMode(sol);
+  if (mode === 'lanes') {
+    return computePathLanesLayout(sol);
+  }
+  return computeCoordsLayout(sol);
+}
+
+function computePathLanesLayout(sol) {
+  const rect = vizWrap ? vizWrap.getBoundingClientRect() : { width: 0, height: 0 };
+  const width = rect.width || 900;
+  const height = rect.height || 560;
+  const padX = 76;
+  const padY = 56;
+  const paths = sol.paths || [];
+  const k = Math.max(1, paths.length);
+  const startX = padX;
+  const endX = width - padX;
+  const midY = height / 2;
+
+  const pos = {};
+  pos[sol.start] = { x: startX, y: midY };
+  pos[sol.end] = { x: endX, y: midY };
+
+  const availH = Math.max(height - 2 * padY, 120);
+  const laneStep = k === 1 ? 0 : availH / (k - 1);
+
+  let maxHops = 1;
+  for (const p of paths) {
+    if (p.length - 1 > maxHops) maxHops = p.length - 1;
+  }
+
+  paths.forEach((p, idx) => {
+    const laneY = k === 1 ? midY : padY + idx * laneStep;
+    const hops = p.length - 1;
+    for (let i = 1; i < hops; i++) {
+      const t = i / hops;
+      pos[p[i]] = {
+        x: startX + (endX - startX) * t,
+        y: laneY,
+      };
+    }
+  });
+
+  const minHorizGap = (endX - startX) / Math.max(maxHops, 2);
+  const minVertGap = k > 1 ? laneStep : availH;
+  const minGap = Math.min(minHorizGap, minVertGap);
+  const nodeRadius = Math.max(7, Math.min(16, minGap * 0.34));
+  const antRadius = Math.max(4.5, Math.min(8, nodeRadius * 0.55));
+  const fontSize = Math.max(8, Math.min(11, nodeRadius * 0.72));
+
+  layoutMetrics = {
+    nodeRadius,
+    antRadius,
+    fontSize,
+    hideLabels: nodeRadius < 9,
+    isDense: false,
+    mode: 'lanes',
+  };
+  return pos;
+}
+
+function computeCoordsLayout(sol) {
   const rooms = sol.rooms;
+  const entries = Object.entries(rooms);
   const xs = [], ys = [];
-  for (const r of Object.values(rooms)) { xs.push(r.x); ys.push(r.y); }
+  for (const [, r] of entries) { xs.push(r.x); ys.push(r.y); }
   const minX = Math.min(...xs), maxX = Math.max(...xs);
   const minY = Math.min(...ys), maxY = Math.max(...ys);
   const rect = vizWrap ? vizWrap.getBoundingClientRect() : { width: 0, height: 0 };
   const width = rect.width || 900;
   const height = rect.height || 560;
-  const pad = 70;
+  const pad = entries.length > 40 ? 40 : 64;
+  const availW = Math.max(width - 2 * pad, 120);
+  const availH = Math.max(height - 2 * pad, 120);
   const rangeX = maxX - minX || 1;
   const rangeY = maxY - minY || 1;
-  const scale = Math.min((width - 2 * pad) / rangeX, (height - 2 * pad) / rangeY);
+  const scale = Math.min(availW / rangeX, availH / rangeY);
+  const offsetX = (width - rangeX * scale) / 2;
+  const offsetY = (height - rangeY * scale) / 2;
+
   const pos = {};
-  for (const [name, r] of Object.entries(rooms)) {
-    pos[name] = { x: pad + (r.x - minX) * scale, y: pad + (r.y - minY) * scale };
+  const coordCounts = new Map();
+  for (const [name, r] of entries) {
+    let px = offsetX + (r.x - minX) * scale;
+    let py = offsetY + (r.y - minY) * scale;
+    const cKey = `${Math.round(px * 10)},${Math.round(py * 10)}`;
+    const dupIdx = coordCounts.get(cKey) || 0;
+    coordCounts.set(cKey, dupIdx + 1);
+    if (dupIdx > 0) {
+      const angle = dupIdx * 2.39996;
+      const dist = 10 + Math.sqrt(dupIdx) * 6;
+      px += Math.cos(angle) * dist;
+      py += Math.sin(angle) * dist;
+    }
+    pos[name] = { x: px, y: py };
   }
+
+  // Compute adaptive node sizing from nearest-neighbor spacing across all rooms
+  const pts = Object.values(pos);
+  let minDist = Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    for (let j = i + 1; j < pts.length; j++) {
+      const dx = pts[i].x - pts[j].x;
+      const dy = pts[i].y - pts[j].y;
+      const d = Math.hypot(dx, dy);
+      if (d > 0.5 && d < minDist) minDist = d;
+    }
+  }
+  if (!Number.isFinite(minDist)) minDist = 60;
+
+  const nodeRadius = Math.max(2.6, Math.min(16, minDist * 0.36));
+  const antRadius = Math.max(2.4, Math.min(6, nodeRadius * 0.55));
+  const fontSize = Math.max(6, Math.min(11, nodeRadius * 0.72));
+  layoutMetrics = {
+    nodeRadius,
+    antRadius,
+    fontSize,
+    hideLabels: nodeRadius < 7.5 || entries.length > 50,
+    isDense: entries.length > 60,
+    mode: 'coords',
+  };
   return pos;
+}
+
+function applyViewportTransform() {
+  if (!viewport) return;
+  viewport.setAttribute('transform', `translate(${viewState.x},${viewState.y}) scale(${viewState.k})`);
+  if (svg) {
+    const showLabelsNow = !layoutMetrics.hideLabels || (layoutMetrics.nodeRadius * viewState.k >= 8.5);
+    svg.classList.toggle('hide-labels', !showLabelsNow);
+  }
+}
+
+function resetView() {
+  viewState = { x: 0, y: 0, k: 1 };
+  applyViewportTransform();
 }
 
 function antPosAt(frameIndex, antId) {
@@ -317,6 +557,14 @@ function antPosInterpolated(frameIndex, t, antId) {
   const p0 = antPosAt(frameIndex, antId);
   const p1 = antPosAt(frameIndex + 1, antId);
   if (!p0 || !p1) return p0;
+  if (layoutMetrics.mode === 'lanes' && Math.abs(p0.y - p1.y) > 0.5) {
+    const mx = (p0.x + p1.x) / 2;
+    const u = 1 - t;
+    return {
+      x: u * u * u * p0.x + 3 * u * u * t * mx + 3 * u * t * t * mx + t * t * t * p1.x,
+      y: u * u * u * p0.y + 3 * u * u * t * p0.y + 3 * u * t * t * p1.y + t * t * t * p1.y,
+    };
+  }
   return { x: p0.x + (p1.x - p0.x) * t, y: p0.y + (p1.y - p0.y) * t };
 }
 
@@ -326,50 +574,146 @@ function clearViz() {
   svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('width', '100%');
   svg.setAttribute('height', '100%');
+  if (layoutMetrics.isDense) svg.classList.add('dense-graph');
+  if (layoutMetrics.hideLabels) svg.classList.add('hide-labels');
+  if (!focusPathsToggle || focusPathsToggle.checked) svg.classList.add('focus-paths');
+
+  viewport = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  viewport.setAttribute('class', 'viewport');
+  svg.appendChild(viewport);
+
+  antLayer = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  antLayer.setAttribute('class', 'ant-layer');
+
   viz.appendChild(svg);
   roomElements = {};
   linkElements = [];
+  antCircles = {};
+  startBadge = null;
+  endBadge = null;
+  applyViewportTransform();
 }
 
 function drawStatic(sol) {
+  // Map edges and intermediate rooms to their disjoint path color
+  const pathEdgeColor = new Map();
+  const pathRoomColor = new Map();
+  if (sol.paths) {
+    sol.paths.forEach((p, idx) => {
+      const color = PATH_COLORS[idx % PATH_COLORS.length];
+      for (let i = 0; i < p.length; i++) {
+        if (p[i] !== sol.start && p[i] !== sol.end) {
+          pathRoomColor.set(p[i], color);
+        }
+        if (i < p.length - 1) {
+          const a = p[i], b = p[i + 1];
+          pathEdgeColor.set(a < b ? a + '\0' + b : b + '\0' + a, color);
+        }
+      }
+    });
+  }
+
+  const linkStroke = Math.max(0.6, Math.min(1.5, layoutMetrics.nodeRadius * 0.14));
+  const isLanes = layoutMetrics.mode === 'lanes';
+
   // Links
-  for (const [a, b] of sol.links) {
-    const pa = roomPositions[a], pb = roomPositions[b];
-    if (!pa || !pb) continue;
-    const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-    line.setAttribute('class', 'link');
-    line.setAttribute('x1', pa.x); line.setAttribute('y1', pa.y);
-    line.setAttribute('x2', pb.x); line.setAttribute('y2', pb.y);
-    svg.appendChild(line);
-    linkElements.push({ el: line, a, b });
+  if (isLanes && sol.paths) {
+    sol.paths.forEach((p, idx) => {
+      const pColor = PATH_COLORS[idx % PATH_COLORS.length];
+      for (let i = 0; i < p.length - 1; i++) {
+        const a = p[i], b = p[i + 1];
+        const pa = roomPositions[a], pb = roomPositions[b];
+        if (!pa || !pb) continue;
+        const pathEl = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        const mx = (pa.x + pb.x) / 2;
+        const d = `M ${pa.x} ${pa.y} C ${mx} ${pa.y}, ${mx} ${pb.y}, ${pb.x} ${pb.y}`;
+        pathEl.setAttribute('d', d);
+        pathEl.setAttribute('class', 'link on-path');
+        pathEl.style.stroke = pColor;
+        pathEl.style.strokeWidth = `${Math.max(1.8, linkStroke * 1.6)}`;
+        viewport.appendChild(pathEl);
+        linkElements.push({ el: pathEl, a, b });
+      }
+    });
+  } else {
+    for (const [a, b] of sol.links) {
+      const pa = roomPositions[a], pb = roomPositions[b];
+      if (!pa || !pb) continue;
+      const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+      const edgeKey = a < b ? a + '\0' + b : b + '\0' + a;
+      const pColor = pathEdgeColor.get(edgeKey);
+      line.setAttribute('class', pColor ? 'link on-path' : 'link');
+      if (pColor) {
+        line.style.stroke = pColor;
+        line.style.strokeWidth = `${Math.max(1.4, linkStroke * 1.6)}`;
+      } else {
+        line.style.strokeWidth = `${linkStroke}`;
+      }
+      line.setAttribute('x1', pa.x); line.setAttribute('y1', pa.y);
+      line.setAttribute('x2', pb.x); line.setAttribute('y2', pb.y);
+      viewport.appendChild(line);
+      linkElements.push({ el: line, a, b });
+    }
   }
 
   // Rooms
+  const baseR = layoutMetrics.nodeRadius;
+  const strokeW = Math.max(0.6, Math.min(1.8, baseR * 0.14));
   for (const [name, r] of Object.entries(sol.rooms)) {
     const p = roomPositions[name];
+    if (!p) continue; // In lanes mode, skip unused rooms
     const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+    const isStart = name === sol.start;
+    const isEnd = name === sol.end;
+    const pColor = pathRoomColor.get(name);
+
     let cls = 'room';
-    if (name === sol.start) cls += ' start';
-    if (name === sol.end)   cls += ' end';
+    let rSize = baseR;
+    if (isStart) { cls += ' start'; rSize = Math.max(baseR * 1.45, 7); }
+    else if (isEnd) { cls += ' end'; rSize = Math.max(baseR * 1.45, 7); }
+    else if (pColor) { cls += ' on-path'; rSize = Math.max(baseR * 1.05, 3.2); }
+    else if (layoutMetrics.isDense) { rSize = Math.max(2.2, baseR * 0.72); }
+
     g.setAttribute('class', cls);
     g.setAttribute('transform', `translate(${p.x},${p.y})`);
+
+    const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+    title.textContent = `${name} (${r.x}, ${r.y})`;
+    g.appendChild(title);
+
     const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-    circle.setAttribute('r', 14);
+    circle.setAttribute('r', rSize);
+    circle.style.strokeWidth = `${strokeW}`;
+    if (pColor && !isStart && !isEnd) {
+      circle.style.fill = pColor;
+    }
     g.appendChild(circle);
+
     const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
     text.textContent = name;
+    text.style.fontSize = `${layoutMetrics.fontSize}px`;
     g.appendChild(text);
-    svg.appendChild(g);
+
+    if (isStart || isEnd) {
+      const badge = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+      badge.setAttribute('class', 'room-badge');
+      badge.setAttribute('y', -(rSize + 7));
+      badge.textContent = '';
+      g.appendChild(badge);
+      if (isStart) startBadge = badge;
+      if (isEnd) endBadge = badge;
+    }
+
+    viewport.appendChild(g);
     roomElements[name] = g;
   }
+
+  // Keep ant layer on top of rooms & links
+  viewport.appendChild(antLayer);
 }
 
 function renderAnts() {
-  const old = svg.querySelectorAll('.ant-layer');
-  old.forEach(el => el.remove());
-
-  const layer = document.createElementNS('http://www.w3.org/2000/svg', 'g');
-  layer.setAttribute('class', 'ant-layer');
+  if (!antLayer) return;
 
   const totalFrames = frames.length;
   const t = progress;
@@ -381,11 +725,11 @@ function renderAnts() {
     const frame = frames[currentFrame];
     const nextFrame = frames[Math.min(currentFrame + 1, totalFrames - 1)];
     for (const [antId, room] of Object.entries(frame)) {
-      activeRooms.add(room);
+      if (room !== solution.start && room !== solution.end) {
+        activeRooms.add(room);
+      }
       const nxt = nextFrame[antId];
       if (nxt && nxt !== room) {
-        const key = antId < nxt ? antId + "-" + nxt : nxt + "-" + antId;
-        // We want room-link, not ant-link. Store by room pair.
         const rkey = room < nxt ? room + "-" + nxt : nxt + "-" + room;
         activeLinks.add(rkey);
       }
@@ -403,21 +747,58 @@ function renderAnts() {
     g.classList.toggle('active', activeRooms.has(name));
   }
 
-  // Draw ants
+  // Update moving ants (hide ants sitting stationary at start or end to avoid giant blobs,
+  // except on frame 0 so users can see where ants begin)
   if (solution) {
+    const antR = layoutMetrics.antRadius;
+    const frame = frames[currentFrame] || {};
+    const nextFrame = frames[Math.min(currentFrame + 1, totalFrames - 1)] || frame;
+    let atStart = 0;
+    let atEnd = 0;
+    const isFirstFrame = currentFrame === 0 && t === 0;
+
     for (let a = 1; a <= solution.ants; a++) {
+      const r0 = frame[a];
+      const r1 = nextFrame[a];
+      if (r0 === solution.start && (r1 === solution.start || t === 0)) atStart++;
+      if (r0 === solution.end && r1 === solution.end) atEnd++;
+
+      const stationaryAtStart = r0 === solution.start && r1 === solution.start;
+      const stationaryAtEnd = r0 === solution.end && r1 === solution.end;
+
+      // Don't hide ants on the very first frame — users need to see them at start
+      const hideStationary = (stationaryAtStart || stationaryAtEnd) && !isFirstFrame;
+
+      let circle = antCircles[a];
+      if (!circle) {
+        circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        circle.setAttribute('class', 'ant');
+        circle.setAttribute('r', antR);
+        antLayer.appendChild(circle);
+        antCircles[a] = circle;
+      }
+
+      if (hideStationary) {
+        circle.style.display = 'none';
+        continue;
+      }
+
       const p = antPosInterpolated(currentFrame, t, a);
-      if (!p) continue;
-      const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-      circle.setAttribute('class', 'ant');
+      if (!p) {
+        circle.style.display = 'none';
+        continue;
+      }
+      circle.style.display = '';
       circle.setAttribute('cx', p.x);
       circle.setAttribute('cy', p.y);
-      circle.setAttribute('r', 5);
-      layer.appendChild(circle);
+      // Add 'moving' class when ant is traveling between rooms
+      const isMoving = t > 0 && r0 !== r1;
+      circle.classList.toggle('moving', isMoving);
     }
-  }
 
-  svg.appendChild(layer);
+    if (startBadge) startBadge.textContent = atStart > 0 ? `${atStart}` : '';
+    if (endBadge) endBadge.textContent = atEnd > 0 ? `${atEnd}` : '';
+  }
 }
 
 function updateUI() {
@@ -475,7 +856,9 @@ function normalizeSolution(data) {
     links: data.links != null ? data.links : data.Links,
     start: data.start != null ? data.start : data.Start,
     end: data.end != null ? data.end : data.End,
+    paths: data.paths != null ? data.paths : data.Paths,
     turns: data.turns != null ? data.turns : data.Turns,
+    solveTimeMs: data.solveTimeMs != null ? data.solveTimeMs : data.SolveTimeMs,
   };
 }
 
@@ -483,6 +866,7 @@ function showSolution(sol) {
   try {
     solution = sol;
     roomPositions = computeLayout(sol);
+    viewState = { x: 0, y: 0, k: 1 };
     frames = buildFrames(sol);
     currentFrame = 0;
     progress = 0;
@@ -494,7 +878,8 @@ function showSolution(sol) {
     statTurns.textContent = sol.turns ? sol.turns.length : '?';
     metaStart.textContent = sol.start ?? '?';
     metaEnd.textContent = sol.end ?? '?';
-    vizMeta.textContent = `${sol.ants ?? '?'} ants • ${sol.rooms ? Object.keys(sol.rooms).length : '?'} rooms • ${sol.links ? sol.links.length : '?'} links • ${sol.turns ? sol.turns.length : '?'} turns`;
+    const pathInfo = sol.paths ? ` • ${sol.paths.length} path${sol.paths.length === 1 ? '' : 's'}` : '';
+    vizMeta.textContent = `${sol.ants ?? '?'} ants • ${sol.rooms ? Object.keys(sol.rooms).length : '?'} rooms • ${sol.links ? sol.links.length : '?'} links${pathInfo} • ${sol.turns ? sol.turns.length : '?'} turns`;
 
     moveLog.innerHTML = '';
     const turns = sol.turns || [];
@@ -559,15 +944,8 @@ function solveInput(input) {
       try {
         const farm = parseInput(input);
         const sol = solve(farm);
-        console.log('[Lem-in] Local solve result:', {ants: sol.ants, rooms: Object.keys(sol.rooms).length, links: sol.links.length, turns: sol.turns.length});
-        showSolution({
-          ants: sol.ants,
-          rooms: sol.rooms,
-          links: sol.links,
-          start: sol.start,
-          end: sol.end,
-          turns: sol.turns,
-        });
+        console.log('[Lem-in] Local solve result:', {ants: sol.ants, rooms: Object.keys(sol.rooms).length, links: sol.links.length, paths: sol.paths?.length, turns: sol.turns.length});
+        showSolution(sol);
       } catch (err2) {
         console.error('[Lem-in] Solve failed:', err2);
         showError('Solve failed: ' + err2.message);
@@ -635,10 +1013,13 @@ fileInput.addEventListener('change', (e) => {
 
 loadSample.addEventListener('click', () => {
   fetch('test0.txt')
-    .then(r => r.text())
+    .then(r => {
+      if (!r.ok) throw new Error('Sample not found');
+      return r.text();
+    })
     .then(text => { pasteInput.value = text; solveInput(text); })
     .catch(() => {
-      const sample = `3\n##start\n0 1 0\n1 5 0\n##end\n2 9 0\n0-1\n1-2`;
+      const sample = `6\n##start\n0 0 2\n1 2 0\n2 4 0\n3 2 4\n4 4 4\n##end\n5 6 2\n0-1\n1-2\n2-5\n0-3\n3-4\n4-5`;
       pasteInput.value = sample; solveInput(sample);
     });
 });
@@ -665,6 +1046,67 @@ window.addEventListener('resize', () => {
   roomPositions = computeLayout(solution);
   clearViz(); drawStatic(solution); renderAnts();
 });
+
+// ---------- Pan & Zoom ----------
+if (fitViewBtn) {
+  fitViewBtn.addEventListener('click', resetView);
+}
+if (focusPathsToggle) {
+  focusPathsToggle.addEventListener('change', () => {
+    if (svg) svg.classList.toggle('focus-paths', focusPathsToggle.checked);
+  });
+}
+if (layoutModeSelect) {
+  layoutModeSelect.addEventListener('change', () => {
+    if (!solution) return;
+    roomPositions = computeLayout(solution);
+    viewState = { x: 0, y: 0, k: 1 };
+    clearViz();
+    drawStatic(solution);
+    renderAnts();
+  });
+}
+if (vizWrap) {
+  let isPanning = false;
+  let panStart = { x: 0, y: 0 };
+
+  vizWrap.addEventListener('wheel', (e) => {
+    if (!solution) return;
+    e.preventDefault();
+    const rect = vizWrap.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+    const nextK = Math.max(0.2, Math.min(14, viewState.k * factor));
+    const ratio = nextK / viewState.k;
+    viewState.x = mx - (mx - viewState.x) * ratio;
+    viewState.y = my - (my - viewState.y) * ratio;
+    viewState.k = nextK;
+    applyViewportTransform();
+  }, { passive: false });
+
+  vizWrap.addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || !solution) return;
+    isPanning = true;
+    panStart = { x: e.clientX - viewState.x, y: e.clientY - viewState.y };
+    vizWrap.classList.add('panning');
+  });
+
+  window.addEventListener('mousemove', (e) => {
+    if (!isPanning) return;
+    viewState.x = e.clientX - panStart.x;
+    viewState.y = e.clientY - panStart.y;
+    applyViewportTransform();
+  });
+
+  window.addEventListener('mouseup', () => {
+    if (!isPanning) return;
+    isPanning = false;
+    vizWrap.classList.remove('panning');
+  });
+
+  vizWrap.addEventListener('dblclick', resetView);
+}
 
 // ---------- Startup validation & auto-load ----------
 function validateDOM() {

@@ -1,4 +1,4 @@
-package main
+package antfarm
 
 import (
 	"fmt"
@@ -6,32 +6,19 @@ import (
 	"strings"
 )
 
-// AntFarm represents the parsed colony.
-type AntFarm struct {
-	Ants    int
-	Rooms   map[string]*Room
-	Links   map[string][]string
-	Start   string
-	End     string
-	RoomOrder []string // preserve order for output
-}
-
-// Room represents a single room in the colony.
-type Room struct {
-	Name string
-	X    int
-	Y    int
-}
-
-func parseInput(input string) (*AntFarm, error) {
+// ParseInput parses lem-in formatted input into an AntFarm.
+func ParseInput(input string) (*AntFarm, error) {
 	farm := &AntFarm{
-		Rooms:  make(map[string]*Room),
-		Links:  make(map[string][]string),
+		Rooms: make(map[string]*Room),
+		Links: make(map[string][]string),
 	}
 
+	linkSeen := make(map[string]map[string]bool)
 	lines := strings.Split(input, "\n")
+
 	var expectStart, expectEnd bool
 	antsParsed := false
+	parsingLinks := false
 
 	for _, raw := range lines {
 		line := strings.TrimSpace(raw)
@@ -39,22 +26,39 @@ func parseInput(input string) (*AntFarm, error) {
 			continue
 		}
 
-		// Handle special ## commands
 		if line == "##start" {
+			if !antsParsed {
+				return nil, fmt.Errorf("ERROR: invalid data format, ##start before number of ants")
+			}
+			if farm.Start != "" || expectStart {
+				return nil, fmt.Errorf("ERROR: invalid data format, duplicate ##start")
+			}
+			if expectEnd {
+				return nil, fmt.Errorf("ERROR: invalid data format, ##end not followed by a room")
+			}
 			expectStart = true
 			continue
 		}
 		if line == "##end" {
+			if !antsParsed {
+				return nil, fmt.Errorf("ERROR: invalid data format, ##end before number of ants")
+			}
+			if farm.End != "" || expectEnd {
+				return nil, fmt.Errorf("ERROR: invalid data format, duplicate ##end")
+			}
+			if expectStart {
+				return nil, fmt.Errorf("ERROR: invalid data format, ##start not followed by a room")
+			}
 			expectEnd = true
 			continue
 		}
 
-		// Comments
+		// Ignore other comments/commands
 		if strings.HasPrefix(line, "#") {
 			continue
 		}
 
-		// Number of ants (first non-comment, non-command line)
+		// First non-comment line must be the number of ants
 		if !antsParsed {
 			n, err := strconv.Atoi(line)
 			if err != nil || n <= 0 {
@@ -67,10 +71,11 @@ func parseInput(input string) (*AntFarm, error) {
 
 		// Try to parse as a link: name1-name2
 		if isLink(line) {
-			parts := strings.SplitN(line, "-", 2)
-			if len(parts) != 2 {
-				return nil, fmt.Errorf("ERROR: invalid data format, malformed link: %s", line)
+			if expectStart || expectEnd {
+				return nil, fmt.Errorf("ERROR: invalid data format, ##start/##end must be followed by a room")
 			}
+			parsingLinks = true
+			parts := strings.SplitN(line, "-", 2)
 			r1, r2 := parts[0], parts[1]
 			if _, ok := farm.Rooms[r1]; !ok {
 				return nil, fmt.Errorf("ERROR: invalid data format, link to unknown room: %s", r1)
@@ -81,17 +86,19 @@ func parseInput(input string) (*AntFarm, error) {
 			if r1 == r2 {
 				return nil, fmt.Errorf("ERROR: invalid data format, room links to itself: %s", r1)
 			}
-			addLink(farm, r1, r2)
+			addLink(farm, linkSeen, r1, r2)
 			continue
 		}
 
-		// Try to parse as a room: name x y
+		if parsingLinks {
+			return nil, fmt.Errorf("ERROR: invalid data format, room defined after links: %s", line)
+		}
+
 		room, err := parseRoom(line)
 		if err != nil {
 			return nil, fmt.Errorf("ERROR: invalid data format, %v", err)
 		}
 
-		// Room name validation
 		if strings.HasPrefix(room.Name, "L") || strings.HasPrefix(room.Name, "#") {
 			return nil, fmt.Errorf("ERROR: invalid data format, invalid room name: %s", room.Name)
 		}
@@ -118,19 +125,27 @@ func parseInput(input string) (*AntFarm, error) {
 	if !antsParsed {
 		return nil, fmt.Errorf("ERROR: invalid data format, no number of ants found")
 	}
+	if expectStart {
+		return nil, fmt.Errorf("ERROR: invalid data format, ##start not followed by a room")
+	}
+	if expectEnd {
+		return nil, fmt.Errorf("ERROR: invalid data format, ##end not followed by a room")
+	}
 	if farm.Start == "" {
 		return nil, fmt.Errorf("ERROR: invalid data format, no start room found")
 	}
 	if farm.End == "" {
 		return nil, fmt.Errorf("ERROR: invalid data format, no end room found")
 	}
+	if farm.Start == farm.End {
+		return nil, fmt.Errorf("ERROR: invalid data format, start and end cannot be the same room")
+	}
 
 	return farm, nil
 }
 
 func isLink(line string) bool {
-	// A link contains exactly one hyphen and no spaces
-	if strings.Contains(line, " ") {
+	if strings.ContainsAny(line, " \t") {
 		return false
 	}
 	parts := strings.Split(line, "-")
@@ -153,13 +168,18 @@ func parseRoom(line string) (*Room, error) {
 	return &Room{Name: parts[0], X: x, Y: y}, nil
 }
 
-func addLink(farm *AntFarm, r1, r2 string) {
-	// Avoid duplicate links
-	for _, l := range farm.Links[r1] {
-		if l == r2 {
-			return
-		}
+func addLink(farm *AntFarm, seen map[string]map[string]bool, r1, r2 string) {
+	if seen[r1] == nil {
+		seen[r1] = make(map[string]bool)
 	}
+	if seen[r2] == nil {
+		seen[r2] = make(map[string]bool)
+	}
+	if seen[r1][r2] {
+		return
+	}
+	seen[r1][r2] = true
+	seen[r2][r1] = true
 	farm.Links[r1] = append(farm.Links[r1], r2)
 	farm.Links[r2] = append(farm.Links[r2], r1)
 }

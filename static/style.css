@@ -290,32 +290,60 @@ a { color: var(--accent); text-decoration: none; }
 }
 
 svg { width: 100%; height: 100%; display: block; }
+.viz-wrap { cursor: grab; user-select: none; }
+.viz-wrap.panning { cursor: grabbing; }
 
 .link {
-  stroke: var(--border);
+  stroke: rgba(148, 163, 184, 0.25);
   stroke-width: 1.5;
   fill: none;
-  transition: stroke 0.2s, stroke-width 0.2s;
+  transition: stroke 0.2s, stroke-width 0.2s, opacity 0.2s;
+}
+.focus-paths .link:not(.on-path):not(.active) {
+  opacity: 0.16;
+}
+.link.on-path {
+  stroke-opacity: 0.85;
+  stroke-width: 2.2;
 }
 .link.active {
   stroke: var(--accent);
-  stroke-width: 2.5;
+  stroke-width: 2.8;
+  opacity: 1;
   filter: drop-shadow(0 0 6px var(--accent-glow));
+}
+.dense-graph .link.active {
+  filter: none;
 }
 
 .room {
   cursor: default;
   filter: drop-shadow(0 2px 4px rgba(0,0,0,0.4));
+  transition: opacity 0.2s;
+}
+.focus-paths .room:not(.on-path):not(.start):not(.end) {
+  opacity: 0.2;
+}
+.dense-graph .room {
+  filter: none !important;
 }
 .room circle {
   stroke: #fff;
   stroke-width: 1.5;
-  pointer-events: none;
-  transition: r 0.2s, fill 0.2s;
+  pointer-events: all;
+  transition: transform 0.15s, fill 0.2s;
 }
 .room.active circle {
-  r: 18;
+  transform: scale(1.22);
   stroke-width: 2;
+}
+.room-badge {
+  pointer-events: none;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 9px;
+  font-weight: 700;
+  fill: #fff;
+  text-anchor: middle;
 }
 .room text {
   pointer-events: none;
@@ -326,6 +354,15 @@ svg { width: 100%; height: 100%; display: block; }
   text-anchor: middle;
   dominant-baseline: middle;
   filter: drop-shadow(0 1px 2px rgba(0,0,0,0.6));
+}
+.dense-graph .room text {
+  filter: none;
+}
+.hide-labels .room:not(.start):not(.end) text {
+  opacity: 0;
+}
+.hide-labels .room:not(.start):not(.end):hover text {
+  opacity: 1;
 }
 .room.start { fill: var(--success); stroke: #166534; }
 .room.end { fill: var(--danger); stroke: #7f1d1d; }
@@ -345,11 +382,31 @@ svg { width: 100%; height: 100%; display: block; }
 
 .ant {
   fill: var(--warning);
-  stroke: #b45309;
-  stroke-width: 1;
+  stroke: #ffffff;
+  stroke-width: 1.5;
   pointer-events: none;
   filter: drop-shadow(0 0 6px rgba(251,191,36,0.5));
-  transition: r 0.2s;
+  animation: antPulse 2s ease-in-out infinite;
+}
+.ant.moving {
+  animation: antPulse 0.8s ease-in-out infinite;
+}
+@keyframes antPulse {
+  0%, 100% { opacity: 1; filter: drop-shadow(0 0 6px rgba(251,191,36,0.5)); }
+  50% { opacity: 0.85; filter: drop-shadow(0 0 10px rgba(251,191,36,0.8)); }
+}
+.dense-graph .ant {
+  filter: none;
+  animation: none;
+}
+.ant-label {
+  fill: #0f172a;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 8px;
+  font-weight: 700;
+  text-anchor: middle;
+  dominant-baseline: central;
+  pointer-events: none;
 }
 
 .ant-layer { }

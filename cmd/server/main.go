@@ -19,12 +19,14 @@ type solveResponse struct {
 	OK    bool   `json:"ok"`
 	Error string `json:"error,omitempty"`
 	// Solution data
-	Ants   int                `json:"ants,omitempty"`
-	Rooms  map[string]*antfarm.Room `json:"rooms,omitempty"`
-	Links  [][2]string        `json:"links,omitempty"`
-	Start  string             `json:"start,omitempty"`
-	End    string             `json:"end,omitempty"`
-	Turns  []antfarm.Turn     `json:"turns,omitempty"`
+	Ants        int                      `json:"ants,omitempty"`
+	Rooms       map[string]*antfarm.Room `json:"rooms,omitempty"`
+	Links       [][2]string              `json:"links,omitempty"`
+	Start       string                   `json:"start,omitempty"`
+	End         string                   `json:"end,omitempty"`
+	Paths       [][]string               `json:"paths,omitempty"`
+	Turns       []antfarm.Turn           `json:"turns,omitempty"`
+	SolveTimeMs float64                  `json:"solveTimeMs,omitempty"`
 }
 
 func solveHandler(w http.ResponseWriter, r *http.Request) {
@@ -51,13 +53,15 @@ func solveHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	respondJSON(w, http.StatusOK, solveResponse{
-		OK:    true,
-		Ants:  solution.Ants,
-		Rooms: solution.Rooms,
-		Links: solution.Links,
-		Start: solution.Start,
-		End:   solution.End,
-		Turns: solution.Turns,
+		OK:          true,
+		Ants:        solution.Ants,
+		Rooms:       solution.Rooms,
+		Links:       solution.Links,
+		Start:       solution.Start,
+		End:         solution.End,
+		Paths:       solution.Paths,
+		Turns:       solution.Turns,
+		SolveTimeMs: solution.SolveTimeMs,
 	})
 }
 
@@ -79,6 +83,9 @@ func main() {
 	mux.HandleFunc("/api/solve", solveHandler)
 	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("/test0.txt", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "test0.txt")
 	})
 
 	// Static files
